@@ -1,0 +1,325 @@
+name: SVT-AV1 PR 3613 native arm64 A/B
+run-name: SVT-AV1 3613 / macos-15 / 12 paired whole encodes per case
+
+on:
+  push:
+    branches:
+      - bench/svt3613-m1
+
+permissions: {}
+
+concurrency:
+  group: svt3613-macos-native
+  cancel-in-progress: false
+
+jobs:
+  compare:
+    if: github.repository == 'xiujunwang-dev/SVT-AV1' && github.event.repository.private == false && github.event.deleted == false
+    runs-on: macos-15
+    timeout-minutes: 75
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
+      HOMEBREW_NO_ANALYTICS: '1'
+      CC: clang
+      CXX: clang++
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check native Apple Silicon and prepare FFmpeg
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          test "$(sysctl -n hw.optional.arm64)" = 1
+          sysctl -n machdep.cpu.brand_string
+          if ! command -v ffmpeg >/dev/null; then
+            brew install ffmpeg
+          fi
+          ffmpeg -hide_banner -decoders 2>&1 | grep 'libdav1d'
+          python3 -V
+          cmake --version
+          clang --version
+      - name: Check coverage and hashes, then time unmodified A and B on one VM
+        timeout-minutes: 57
+        run: |
+          set -euo pipefail
+          python3 -u - <<'PY'
+          #!/usr/bin/env python3
+          """PR #3613: pinned public sources, in-process validation separate from timed A/B."""
+          import resource, csv, hashlib, json, math, os, platform, random, re, shutil
+          import statistics as st, subprocess as sp, sys, tarfile, tempfile, time, urllib.request
+          from pathlib import Path
+
+          REV={
+           'A': ('9f3f47ce4a714263232f4a05b0293a03888b597e','4dba10ba1ac41a448132a4ad97c445c43d13c1e3394549a8e59153b4f5b009f0'),
+           'B': ('553780e3eaa69f1129704c7f0828509e00eb18ab','dbda4dbe400760dea2dbb5b6739b11978b70c361acd736c690b89dfcb272f607')}
+          DATA={
+           'shoe': ('shoe/batch-14/30','328e7e930fca603be52383f14c85596abe8bcb0a8c3b454af08776a323186bd1'),
+           'laptop': ('laptop/batch-3/14','b5ae6928ab0359cd5711f6568f25695d859861abd5296b3b999f442ef4d29179'),
+           'bottle': ('bottle/batch-3/14','51459d3bf99abbb6cae0ada0cdf5123714724e75a7e9d346ed11ead7583e1ba2')}
+          CFG='--fps-num 30 --fps-denom 1 -n 48 --preset 4 --crf 49 --tune 0 --aq-mode 2 --scd 1 --hierarchical-levels 4 --lookahead 32 --lp 4 --mbr-overshoot-pct 40 --keyint 48 --progress 0'.split()
+          SYM='svt_av1_fwd_txfm2d_16x16_N4_sub_dct_neon'
+          TRACE_DECL = """
+          #include <stdio.h>
+          static unsigned long long pr3613_calls;
+          static void __attribute__((destructor)) pr3613_dump(void) {
+              fprintf(stderr, "\\nPR3613_NEON_CALLS=%llu\\n", __atomic_load_n(&pr3613_calls, __ATOMIC_RELAXED));
+          }
+          """
+          def fail_if(cond, msg):
+              if cond: raise RuntimeError(msg)
+          def sha(path):
+              s=hashlib.sha256()
+              with open(path,'rb') as f:
+                  for b in iter(lambda:f.read(1024*1024),b''): s.update(b)
+              return s.hexdigest()
+          def get(url, dest, expected):
+              if not dest.exists():
+                  print('Download:',url,flush=True)
+                  part=dest.with_suffix('.part')
+                  for attempt in range(3):
+                      try:
+                          with urllib.request.urlopen(url,timeout=90) as q, part.open('wb') as f:
+                              shutil.copyfileobj(q,f)
+                          fail_if(sha(part)!=expected,'Incorrect download hash')
+                          part.replace(dest)
+                          break
+                      except OSError:
+                          if attempt==2: raise
+                          time.sleep(2**attempt)
+              fail_if(sha(dest)!=expected,'SHA-256 mismatch; refusing this archive or input: '+str(dest))
+          def write(path, obj):
+              Path(path).write_text(json.dumps(obj,indent=2,ensure_ascii=False)+'\n')
+          def output(*args):
+              return sp.check_output(list(args),text=True,stderr=sp.STDOUT).strip()
+          def extract(package, dest, commit):
+              dest.mkdir()
+              with tarfile.open(package,'r:gz') as t:
+                  for f in t:
+                      parts=f.name.split('/')
+                      fail_if(parts[0]!='SVT-AV1-'+commit or any(p in ('..','.') for p in parts) or
+                              not(f.isfile() or f.isdir()),'Unexpected archive entry')
+                      if len(parts)<2: continue
+                      p=dest.joinpath(*parts[1:])
+                      if f.isdir(): p.mkdir(parents=True,exist_ok=True); continue
+                      p.parent.mkdir(parents=True,exist_ok=True)
+                      with t.extractfile(f) as i,p.open('xb') as o: shutil.copyfileobj(i,o)
+                      p.chmod(0o755 if f.mode&0o111 else 0o644)
+          def instrument(content):
+              before='void '+SYM+'('
+              fail_if(content.count(before)!=1,'NEON target signature changed')
+              i=content.index(before)
+              j=content.index('{',i)+1
+              return content[:i]+TRACE_DECL+content[i:j]+'\n    __atomic_fetch_add(&pr3613_calls, 1ULL, __ATOMIC_RELAXED);\n'+content[j:]
+          def build(root, tag, jobs):
+              rev,digest=REV['B' if tag=='T' else tag]
+              tgz=root/(rev+'.tgz')
+              get('https://codeload.github.com/AOMediaCodec/SVT-AV1/tar.gz/'+rev,tgz,digest)
+              src=root/('src-'+tag); builddir=root/('build-'+tag); out=builddir/'bin'
+              extract(tgz,src,rev)
+              if tag=='T':
+                  f=src/'Source/Lib/ASM_NEON/highbd_fwd_txfm_neon.c'
+                  f.write_text(instrument(f.read_text()))
+              cm=['cmake','-S',str(src),'-B',str(builddir),'-DCMAKE_BUILD_TYPE=Release',
+                  '-DCMAKE_OUTPUT_DIRECTORY='+str(out),'-DSVT_AV1_LTO=OFF','-DEXCLUDE_HASH=ON',
+                  '-DBUILD_SHARED_LIBS=OFF','-DBUILD_APPS=ON','-DBUILD_TESTING=OFF']
+              if platform.system()=='Darwin':cm+=['-DCMAKE_OSX_ARCHITECTURES=arm64']
+              print('Build',tag,rev,flush=True)
+              with (root/('build-'+tag+'.log')).open('wb') as f:
+                  sp.run(cm,stdout=f,stderr=sp.STDOUT,check=True)
+                  sp.run(['cmake','--build',str(builddir),'--config','Release','--parallel',str(jobs),
+                          '--target','SvtAv1EncApp'],check=True,stdout=f,stderr=sp.STDOUT)
+              bins=[p for p in out.rglob('SvtAv1EncApp') if p.is_file()]
+              fail_if(len(bins)!=1,'Expected one encoder executable in '+str(out))
+              binary=bins[0]
+              desc=output('file','-b',str(binary))
+              fail_if(not re.search('arm64|aarch64',desc,re.I),'Non-ARM executable: '+desc)
+              return binary
+          def inputs(root):
+              videos=[]
+              for name,(path,digest) in DATA.items():
+                  f=root/(name+'.MOV')
+                  get('https://storage.googleapis.com/objectron/videos/'+path+'/video.MOV',f,digest)
+                  videos.append((name,f))
+              jobs=[]
+              for n,(name,mov) in enumerate(videos):
+                  for w,h,d in [(720,960,d) for d in [8,10]]+([(360,480,8)] if n==0 else []):
+                      case=f'{name}-{w}x{h}-{d}b'
+                      dest=root/(case+'.yuv')
+                      fmt='yuv420p' if d==8 else 'yuv420p10le'
+                      sp.run(['ffmpeg','-nostdin','-hide_banner','-loglevel','error','-threads','2','-i',str(mov),
+                              '-an','-filter_threads','1','-vf',f'scale={w}:{h}:flags=bicubic+accurate_rnd+bitexact,setsar=1',
+                              '-frames:v','48','-fps_mode','passthrough','-pix_fmt',fmt,'-f','rawvideo',str(dest)],check=True)
+                      fail_if(dest.stat().st_size!=w*h*3//2*(1 if d==8 else 2)*48,'Need >=48 decodable frames: '+case)
+                      jobs.append(dict(case=case,w=w,h=h,d=d,raw_sha256=sha(dest),expect_hit=w*h>=660480))
+              return jobs
+          def cpu_seconds():
+              u=resource.getrusage(resource.RUSAGE_CHILDREN)
+              return u.ru_utime+u.ru_stime
+
+          def payload_sha(path):
+              # Parse the IVF records; require a complete, nonempty AV1 payload.
+              data=path.read_bytes()
+              fail_if(data[:4]!=b'DKIF' or data[8:12]!=b'AV01','Unexpected IVF header')
+              i=int.from_bytes(data[6:8],'little')
+              fail_if(i<32 or i>=len(data),'Truncated IVF header')
+              digest=hashlib.sha256()
+              n=0
+              while i<len(data):
+                  fail_if(i+12>len(data),'Truncated frame header')
+                  size=int.from_bytes(data[i:i+4],'little')
+                  i+=12
+                  fail_if(size<=0 or i+size>len(data),'Invalid payload length')
+                  digest.update(data[i:i+size])
+                  i+=size
+                  n+=size
+              return digest.hexdigest(),n
+
+          def encode(root, binfile, job, tag, roundnum):
+              dst=root/(job['case']+'-'+tag+'.ivf')
+              cmd=[str(binfile),'-i',str(root/(job['case']+'.yuv')),'-w',str(job['w']),'-h',str(job['h']),
+                   '--input-depth',str(job['d']),*CFG,'-b',str(dst)]
+              # Whole executable wall time, including startup, reading raw input, flushing and file I/O.
+              # The separate instrumented build T only runs before measurement.
+              cpu0=cpu_seconds()
+              t=time.perf_counter_ns()
+              p=sp.run(cmd,stdout=sp.PIPE,stderr=sp.STDOUT)
+              elapsed=(time.perf_counter_ns()-t)/1e9
+              cpu=cpu_seconds()-cpu0
+              log=p.stdout.decode(errors='replace')
+              (root/'logs'/(job['case']+'-'+tag+'-'+str(roundnum)+'.log')).write_text(log)
+              fail_if(p.returncode!=0 or not dst.is_file() or dst.stat().st_size<=32,'Encoding failed:\n'+log[-1500:])
+              fail_if(not re.search('asm level selected[^\\n]*(?:neon|sve)',log,re.I),'ARM SIMD not selected: '+job['case'])
+              h=sha(dst)
+              if tag=='T':
+                  hits=re.findall(r'PR3613_NEON_CALLS=(\d+)',log)
+                  fail_if(len(hits)!=1 or bool(int(hits[0]))!=job['expect_hit'],'Unexpected NEON dispatch: '+str(hits))
+                  job['calls']=int(hits[0])
+              if 'ivf_sha256' not in job:
+                  job.update(ivf_sha256=h,ivf_bytes=dst.stat().st_size)
+              fail_if(h!=job['ivf_sha256'],'IVF mismatch: '+job['case']+' '+tag+' '+str(roundnum))
+              if roundnum==0:
+                  payload,size=payload_sha(dst)
+                  fail_if(job.setdefault('av1_payload_sha256',payload)!=payload,'Raw AV1 mismatch')
+                  job['payload_bytes']=size
+                  # Separate untimed check: native FFmpeg AV1 decode, exactly 48 displayed frames.
+                  fmt='yuv420p' if job['d']==8 else 'yuv420p10le'
+                  yuv=sp.check_output(['ffmpeg','-v','error','-xerror','-nostdin','-threads','2','-c:v','libdav1d','-i',str(dst),
+                          '-fps_mode','passthrough','-pix_fmt',fmt,'-f','rawvideo','-'])
+                  fail_if(len(yuv)!=job['w']*job['h']*3//2*(1 if job['d']==8 else 2)*48,'Decoded frame count mismatch')
+                  digest=hashlib.sha256(yuv).hexdigest()
+                  fail_if(job.setdefault('decoded_sha256',digest)!=digest,'Decoded frame hash mismatch')
+              return elapsed,cpu,h
+          def summary(rows,jobs):
+              # Each block balances AB/BA order for every source; resample whole blocks, not frames.
+              groups={j['case']:[j['case']] for j in jobs}
+              groups['all_active']=[j['case'] for j in jobs if j['expect_hit']]
+              res={}
+              for group,names in groups.items():
+                  these=[r for r in rows if r['case'] in names]
+                  blocks=sorted(set(r['block'] for r in these))
+                  byblock=[]
+                  for b in blocks:
+                      pts=[r for r in these if r['block']==b]
+                      fail_if(len(pts)!=len(names)*2,'Unbalanced block')
+                      byblock.append(st.mean(math.log(r['B_s']/r['A_s']) for r in pts))
+                  pct=lambda logratio: 100*(1-math.exp(logratio))
+                  rng=random.Random(3613)
+                  boots=sorted(pct(sum(rng.choices(byblock,k=len(blocks)))/len(blocks)) for _ in range(10000))
+                  point=pct(st.mean(byblock));ci=[boots[249],boots[9749]]
+                  cpu_pct=pct(st.mean(math.log(r['B_cpu_s']/r['A_cpu_s']) for r in these))
+                  res[group]=dict(pairs=len(these),blocks=len(blocks),baseline_median_seconds=st.median(r['A_s'] for r in these),
+                                  candidate_median_seconds=st.median(r['B_s'] for r in these),
+                                  cpu_saving_pct=cpu_pct,elapsed_saving_pct=point,bootstrap95_pct=ci,faster_pairs=sum(r['B_s']<r['A_s'] for r in these),
+                                  result=('too_few_blocks' if len(blocks)<6 else 'inconclusive' if ci[0]<=0<=ci[1] else
+                                          'faster' if ci[0]>0 else 'slower'))
+              return res
+          def main():
+              fail_if(platform.machine()!='arm64' or platform.system()!='Darwin','Need a native Apple Silicon runner')
+              fail_if(output('sysctl','-n','hw.optional.arm64')!='1','Native Apple Silicon required')
+              fail_if(output('uname','-m')!='arm64','Rosetta or non-ARM runner')
+              pairs=12
+              for exe in ['cmake','ffmpeg','file','cc','c++']: fail_if(not shutil.which(exe),'Missing dependency: '+exe)
+              root=Path(tempfile.mkdtemp(prefix='svt3613-',dir=Path.cwd())).resolve()
+              print('Stand-alone Release builds; 12 balanced pairs per input.',flush=True)
+              (root/'logs').mkdir()
+              meta=dict(native_arch=platform.machine(),system=platform.system(),release=platform.release(),cores=os.cpu_count(),
+                        cmake=output('cmake','--version').splitlines()[0],cc=output('cc','--version').splitlines()[0],
+                        ffmpeg=output('ffmpeg','-version').splitlines()[0],config=CFG,rev=REV,
+                        positive_means='B uses less whole-command wall time than A',cpu_hint='no timing from the traced build')
+              if platform.system()=='Darwin': meta['cpu']=output('sysctl','-n','machdep.cpu.brand_string')
+              meta.update(source_mov=DATA,runner_label='macos-15',runner_image=os.environ.get('ImageVersion','unknown'),
+                          calibration='6 AB/BA blocks; CI relates to repeated trials, not population uncertainty.',
+                          encoder_build='Release, LTO off, static SVT library, arm64, Apple clang, normal SIMD',
+                          depth_note='10-bit inputs are converted from 8-bit Objectron; no native 10-bit capture.')
+              jobs=inputs(root)
+              bins={t:build(root,t,3) for t in 'ABT'}
+              meta['binaries']={t:sha(f) for t,f in bins.items()}
+              write(root/'host.json',meta)
+              for j in jobs:
+                  for tag in 'ABT': encode(root,bins[tag],j,tag,0)
+                  print('PASS warmup + separate dispatch check:',j['case'],'calls',j['calls'],flush=True)
+              write(root/'checks.json',jobs)
+              rows=[]; rng=random.Random(3613)
+              with (root/'pairs.csv').open('w',newline='') as fh:
+                  writer=csv.DictWriter(fh,fieldnames=['case','block','pair','order','A_s','B_s','A_cpu_s','B_cpu_s','sha256']);writer.writeheader()
+                  for block in range(1,pairs//2+1):
+                      order=jobs.copy();rng.shuffle(order)
+                      first={j['case']:rng.choice(['AB','BA']) for j in jobs}
+                      for r in [0,1]:
+                          for j in (order if not r else reversed(order)):
+                              ab=first[j['case']][::1 if not r else -1]
+                              pair=2*block-1+r
+                              row=dict(case=j['case'],block=block,pair=pair,order=ab)
+                              for t in ab:
+                                  sec,cpu,h=encode(root,bins[t],j,t,pair)
+                                  row[t+'_cpu_s']=cpu
+                                  row[t+'_s']=sec;row['sha256']=h
+                              rows.append(row);writer.writerow(row);fh.flush()
+                      print(f'Completed {2*block}/{pairs} pairs per clip',flush=True)
+              stats=summary(rows,jobs)
+              write(root/'results.json',stats)
+              print(json.dumps(stats['all_active'],indent=2))
+              # Only the explicitly selected small reports are published. No clips, paths or binaries.
+              pub=Path('public-results')
+              pub.mkdir()
+              for name in ['host.json','checks.json','pairs.csv','results.json']:
+                  shutil.copyfile(root/name,pub/name)
+              with (pub/'SHA256SUMS').open('w') as f:
+                  for name in ['host.json','checks.json','pairs.csv','results.json']:
+                      print(sha(pub/name),name,file=f)
+              control=next(j['case'] for j in jobs if not j['expect_hit'])
+              active=stats['all_active']
+              flagged=(stats[control]['result']!='inconclusive' or
+                       abs(stats[control]['elapsed_saving_pct'])>=abs(active['elapsed_saving_pct']))
+              verdict='inconclusive: control drift or overlap with zero' if flagged or active['result']=='inconclusive' else active['result']+' on this VM (provisional)'
+              with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as out:
+                  print('## SVT-AV1 #3613 • whole-process wall time', file=out)
+                  print('Hosted macOS arm64 /',meta['cpu'],'• 48 frames, preset 4, CRF 49. **'+verdict+'**',file=out)
+                  print('\n| Case | Untimed NEON calls | Pairs | A median s | B median s | Time saved | Repeated-block 95% interval |',file=out)
+                  print('|---|---:|---:|---:|---:|---:|---:|',file=out)
+                  for name,r in stats.items():
+                      hits=next((j['calls'] for j in jobs if j['case']==name),'active only')
+                      lo,hi=r['bootstrap95_pct']
+                      print(f"| {name} | {hits} | {r['pairs']} | {r['baseline_median_seconds']:.4f} | {r['candidate_median_seconds']:.4f} | {r['elapsed_saving_pct']:+.3f}% | [{lo:+.3f}%, {hi:+.3f}%] |",file=out)
+                  print('\nPositive = less elapsed time, calculated from paired log ratios, not the ratio of medians. The 360x480 control is excluded from all_active. Converted 10-bit input. Results describe these clips on this hosted VM only. More pairs are needed for borderline results.',file=out)
+              print('Control-aware interpretation:',verdict)
+              for name in ['host.json','checks.json','pairs.csv','results.json','SHA256SUMS']:
+                  print('--- '+name+' ---')
+                  print((pub/name).read_text())
+          if __name__=='__main__':main()
+          PY
+      - name: Retain compact measurement records only
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: svt3613-macos-arm64
+          path: |
+            public-results/host.json
+            public-results/checks.json
+            public-results/pairs.csv
+            public-results/results.json
+            public-results/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
