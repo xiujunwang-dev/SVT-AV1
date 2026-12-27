@@ -686,9 +686,11 @@ static void eval_sub_mini_gop(PictureDecisionContext* ctx, EncodeContext* enc_ct
                               PictureParentControlSet* mid_pcs, PictureParentControlSet* end_pcs) {
     early_hme(ctx, end_pcs, start_pcs);
 
-    const uint8_t  full_active = ctx->perc_active;
-    const uint64_t full_dist   = ctx->norm_dist;
-    const uint8_t  full_cplx   = ctx->perc_cplx;
+    if (ctx->perc_active < 95) {
+        return;
+    }
+    const uint64_t full_dist = ctx->norm_dist;
+    const uint8_t  full_cplx = ctx->perc_cplx;
 
     early_hme(ctx, end_pcs, mid_pcs);
     const uint64_t last_dist   = ctx->norm_dist;
@@ -705,7 +707,7 @@ static void eval_sub_mini_gop(PictureDecisionContext* ctx, EncodeContext* enc_ct
         ctx->perc_cplx < 25 && ctx->norm_dist < HIGH_DIST_TH && (ctx->norm_dist + last_dist) / 2 < limit;
     const bool by_mv = MIN(ctx->mv_in_out_count, last_mv) > 40 && MAX(ctx->mv_in_out_count, last_mv) > 55;
 
-    if (full_active >= 95 && consistent && (by_dist || by_mv)) {
+    if (consistent && (by_dist || by_mv)) {
         ctx->mini_gop_activity_array[top_layer_idx]  = true;
         ctx->mini_gop_activity_array[sub_layer_idx0] = false;
         ctx->mini_gop_activity_array[sub_layer_idx1] = false;
