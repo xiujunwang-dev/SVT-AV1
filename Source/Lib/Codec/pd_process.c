@@ -557,6 +557,7 @@ void dg_detector_hme_level0(PictureParentControlSet* ppcs, uint32_t seg_idx) {
     uint32_t y_b64_start_idx = SEGMENT_START_IDX(y_seg_idx, pic_height_in_b64, ppcs->me_segments_row_count);
     uint32_t y_b64_end_idx   = SEGMENT_END_IDX(y_seg_idx, pic_height_in_b64, ppcs->me_segments_row_count);
 
+    DGDetectorMetrics local = {0};
     for (uint32_t y_b64_idx = y_b64_start_idx; y_b64_idx < y_b64_end_idx; ++y_b64_idx) {
         for (uint32_t x_b64_idx = x_b64_start_idx; x_b64_idx < x_b64_end_idx; ++x_b64_idx) {
             uint32_t b64_origin_x = x_b64_idx * 64;
@@ -577,44 +578,46 @@ void dg_detector_hme_level0(PictureParentControlSet* ppcs, uint32_t seg_idx) {
                           &hme_level0_sad,
                           &sr_center);
 
-            // lock the dg metrics calculation using a mutex, only one segment can modify the data at a time
-            svt_block_on_mutex(ppcs->dg_detector->metrics_mutex);
-            ppcs->dg_detector->metrics.tot_dist += hme_level0_sad;
+            local.tot_dist += hme_level0_sad;
 
-            ppcs->dg_detector->metrics.tot_cplx += (hme_level0_sad > (16 * 16 * 30));
-            ppcs->dg_detector->metrics.tot_active += ((abs(sr_center.x) > 0) || (abs(sr_center.y) > 0));
+            local.tot_cplx += (hme_level0_sad > (16 * 16 * 30));
+            local.tot_active += ((abs(sr_center.x) > 0) || (abs(sr_center.y) > 0));
             if (y_b64_idx < pic_height_in_b64 / 2) {
                 if (sr_center.y > 0) {
-                    --ppcs->dg_detector->metrics.sum_in_vectors;
+                    --local.sum_in_vectors;
                 } else if (sr_center.y < 0) {
-                    ++ppcs->dg_detector->metrics.sum_in_vectors;
+                    ++local.sum_in_vectors;
                 }
             } else if (y_b64_idx > pic_height_in_b64 / 2) {
                 if (sr_center.y > 0) {
-                    ++ppcs->dg_detector->metrics.sum_in_vectors;
+                    ++local.sum_in_vectors;
                 } else if (sr_center.y < 0) {
-                    --ppcs->dg_detector->metrics.sum_in_vectors;
+                    --local.sum_in_vectors;
                 }
             }
 
             // Does the col vector point inwards or outwards?
             if (x_b64_idx < pic_width_in_b64 / 2) {
                 if (sr_center.x > 0) {
-                    --ppcs->dg_detector->metrics.sum_in_vectors;
+                    --local.sum_in_vectors;
                 } else if (sr_center.x < 0) {
-                    ++ppcs->dg_detector->metrics.sum_in_vectors;
+                    ++local.sum_in_vectors;
                 }
             } else if (x_b64_idx > pic_width_in_b64 / 2) {
                 if (sr_center.x > 0) {
-                    ++ppcs->dg_detector->metrics.sum_in_vectors;
+                    ++local.sum_in_vectors;
                 } else if (sr_center.x < 0) {
-                    --ppcs->dg_detector->metrics.sum_in_vectors;
+                    --local.sum_in_vectors;
                 }
             }
-            svt_release_mutex(ppcs->dg_detector->metrics_mutex);
         }
     }
+
     svt_block_on_mutex(ppcs->dg_detector->metrics_mutex);
+    ppcs->dg_detector->metrics.tot_dist += local.tot_dist;
+    ppcs->dg_detector->metrics.tot_cplx += local.tot_cplx;
+    ppcs->dg_detector->metrics.tot_active += local.tot_active;
+    ppcs->dg_detector->metrics.sum_in_vectors += local.sum_in_vectors;
     ppcs->dg_detector->metrics.seg_completed++;
     if (ppcs->dg_detector->metrics.seg_completed == (ppcs->me_segments_column_count * ppcs->me_segments_row_count)) {
         // signal that all the hme_level0 segments have been performed and dg metrics collected for the frame
