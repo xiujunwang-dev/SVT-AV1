@@ -681,6 +681,32 @@ static void early_hme(PictureDecisionContext* ctx, PictureParentControlSet* src_
 #define HIGH_DIST_TH 16 * 16 * 18
 #define LOW_DIST_TH 16 * 16 * 2
 
+static bool can_refine_mini_gop_split(const PictureDecisionContext* ctx, const EncodeContext* enc_ctx) {
+    if (enc_ctx->pre_assignment_buffer_count != 32 || enc_ctx->pre_assignment_buffer_intra_count ||
+        enc_ctx->pre_assignment_buffer_eos_flag || ctx->enable_startup_mg || enc_ctx->sf_cfg.sframe_dist > 0) {
+        return false;
+    }
+    const PictureParentControlSet*  start = enc_ctx->pre_assignment_buffer[0]->object_ptr;
+    const EbSvtAv1EncConfiguration* cfg   = &start->scs->static_config;
+    if (cfg->hierarchical_levels != 5 || cfg->pred_structure != RANDOM_ACCESS || cfg->enc_mode != ENC_M4 ||
+        cfg->encoder_bit_depth != EB_EIGHT_BIT || cfg->tune != TUNE_VQ || cfg->sframe_posi.sframe_posis ||
+        cfg->rate_control_mode != SVT_AV1_RC_MODE_CQP_OR_CRF || cfg->aq_mode != 2 || cfg->max_bit_rate) {
+        return false;
+    }
+    for (unsigned i = 0; i < enc_ctx->pre_assignment_buffer_count; ++i) {
+        const PictureParentControlSet* pcs = enc_ctx->pre_assignment_buffer[i]->object_ptr;
+        if (pcs->scene_change_flag || pcs->idr_flag || pcs->cra_flag || pcs->end_of_sequence_flag ||
+            pcs->aligned_width != start->aligned_width || pcs->aligned_height != start->aligned_height) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool strong_half(uint64_t full_dist, uint64_t dist, uint8_t cplx, uint8_t active) {
+    return active >= 95 && cplx == 0 && dist < HIGH_DIST_TH && dist + LOW_DIST_TH <= full_dist;
+}
+
 static void eval_sub_mini_gop(PictureDecisionContext* ctx, EncodeContext* enc_ctx, uint64_t top_layer_idx,
                               uint64_t sub_layer_idx0, uint64_t sub_layer_idx1, PictureParentControlSet* start_pcs,
                               PictureParentControlSet* mid_pcs, PictureParentControlSet* end_pcs) {
@@ -702,7 +728,9 @@ static void eval_sub_mini_gop(PictureDecisionContext* ctx, EncodeContext* enc_ct
     const uint64_t limit     = (keep_long ? 25 : 75) * full_dist / 100;
     const bool check_dist    = full_dist > LOW_DIST_TH && full_cplx > 0 && last_cplx < 25 && last_dist < HIGH_DIST_TH &&
         last_dist / 2 < limit;
-    if (!check_dist && last_mv <= 40) {
+    const bool refine = keep_long && strong_half(full_dist, last_dist, last_cplx, last_active) &&
+        can_refine_mini_gop_split(ctx, enc_ctx);
+    if (!check_dist && !refine && last_mv <= 40) {
         return;
     }
 
@@ -713,7 +741,9 @@ static void eval_sub_mini_gop(PictureDecisionContext* ctx, EncodeContext* enc_ct
         (ctx->norm_dist + last_dist) / 2 < limit;
     const bool by_mv = MIN(ctx->mv_in_out_count, last_mv) > 40 && MAX(ctx->mv_in_out_count, last_mv) > 55;
 
-    if (consistent && (by_dist || by_mv)) {
+    const bool shorter_refs = refine && strong_half(full_dist, ctx->norm_dist, ctx->perc_cplx, ctx->perc_active) &&
+        5 * (ctx->norm_dist + last_dist) <= 7 * full_dist;
+    if (consistent && (by_dist || by_mv || shorter_refs)) {
         ctx->mini_gop_activity_array[top_layer_idx]  = true;
         ctx->mini_gop_activity_array[sub_layer_idx0] = false;
         ctx->mini_gop_activity_array[sub_layer_idx1] = false;
