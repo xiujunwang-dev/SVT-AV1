@@ -698,13 +698,18 @@ static void eval_sub_mini_gop(PictureDecisionContext* ctx, EncodeContext* enc_ct
     const uint8_t  last_cplx   = ctx->perc_cplx;
     const int16_t  last_mv     = ctx->mv_in_out_count;
 
-    early_hme(ctx, mid_pcs, start_pcs);
     const bool     keep_long = enc_ctx->mini_gop_cnt_per_gop > 1 && enc_ctx->previous_mini_gop_hierarchical_levels == 5;
     const uint64_t limit     = (keep_long ? 25 : 75) * full_dist / 100;
-    const bool     consistent = !(ctx->perc_active >= 95 && last_active < 75) &&
+    const bool     check_dist = full_dist > LOW_DIST_TH && full_cplx > 0 && last_cplx < 25 && last_dist < HIGH_DIST_TH;
+    if (!check_dist && last_mv <= 40) {
+        return;
+    }
+
+    early_hme(ctx, mid_pcs, start_pcs);
+    const bool consistent = !(ctx->perc_active >= 95 && last_active < 75) &&
         !(ctx->perc_active < 75 && last_active >= 95);
-    const bool by_dist = full_dist > LOW_DIST_TH && full_cplx > 0 && last_cplx < 25 && last_dist < HIGH_DIST_TH &&
-        ctx->perc_cplx < 25 && ctx->norm_dist < HIGH_DIST_TH && (ctx->norm_dist + last_dist) / 2 < limit;
+    const bool by_dist = check_dist && ctx->perc_cplx < 25 && ctx->norm_dist < HIGH_DIST_TH &&
+        (ctx->norm_dist + last_dist) / 2 < limit;
     const bool by_mv = MIN(ctx->mv_in_out_count, last_mv) > 40 && MAX(ctx->mv_in_out_count, last_mv) > 55;
 
     if (consistent && (by_dist || by_mv)) {
