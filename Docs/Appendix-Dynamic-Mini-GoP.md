@@ -63,31 +63,43 @@ The proposed method to decide on temporal complexity is to analyze motion for on
  For each target base layer frame, this early-ME search returns the normalized distortion, the percentage of complex SB(s),
  the percentage of active SB(s), and the MV(s) in/out count (i.e. MVs pointing into or out of the picture).
 
-|**Configuration(s)***|**Number of early-ME searches per 6L mini-GOP**|**(base layer picture, reference) pairs**|
-|--- |--- |--- |
-|5L/6L Switch|1 + 2 = 3|(31,0), (15,0), (31, 15)|
-|4L/5L/6L switch|1 + 2 + 4 = 7|...|
-|3L/4L/5L/6L switch|1 + 2 + 4 + 8 = 15|...|
-- nL refers to an n layer prediction structure.
+For a complete 32-picture mini-GoP, the detector compares a six-layer (6L) structure with two five-layer (5L)
+structures. It searches up to three picture pairs in the following order. Indices are relative to the start of the
+window, and each pair lists the source picture first.
 
-For example, when deciding between a six layer (6L) prediction structure and a five-layer (5L) prediction structure for the fist mini-GoP in a clip,
- a fist early motion search is performed using the (base layer picture, reference) pair (31, 0), which represents one search, followed by two searches
- based on the 5L prediction structure using pairs (15,0) and (31, 15), for a total of three searches.
+| Interval | Picture pair | When to search |
+| --- | --- | --- |
+| Full window | (31, 0) | Always when evaluating a 6L split |
+| Second half | (31, 15) | At least 95% of blocks in the full window are active |
+| First half | (15, 0) | At least one split criterion can still be met |
+
+A block is active if its motion vector is nonzero and complex if its SAD exceeds 30 per downsampled pixel.
+Each worker accumulates the statistics locally, then merges its segment totals under the completion lock.
 
 ### Prediction structure selection
 
-For the case of switching between 5L and 6L, let top_mini_gop refer to the 6L mini-GoP, and sub_mini_gop_0  and sub_mini_gop_1 refer to the 5L mini-GoPs
- that result from splitting the 6L min-GoP into two 5L mini-GoPs. Three sets of temporal statistics are available based on the early motion analysis:
+The detector keeps the 6L structure if fewer than 95% of blocks are active across the full window. It also keeps
+6L if one half has at least 95% active blocks and the other has less than 75%. Otherwise, any of the following
+conditions can select two 5L mini-GoPs:
 
-- One for the default 6L mini-Gop (e.g. based on the (31,0) early motion analysis). Let top_mini_gop_dist the frame distortion resulting from such analysis.
-- One for each of the two 5L sub_min_gops (e.g. based on the (15,0) and (31,15) early motion analysis). Let sub_mini_gop_0_dist and  sub_mini_gop_1_dist
- denote the corresponding frame distortions resulting from such analysis.
+- **Distortion:** The full window has at least 1% complex blocks and each half has less than 25%. The full-window
+  distortion must exceed the low threshold, and each half must be below the high threshold. The mean distortion
+  of the halves must be below 75% of the full-window distortion, or 25% when the detector favors retaining the
+  previous 6L structure. This bias applies when the mini-GoP counter exceeds one and the previous group used 6L.
+  The detector rounds down the mean and the limit separately.
+- **Motion direction:** Both halves have an in/out motion score above 40 and at least one exceeds 55.
+- **Sustained motion at preset 4:** When the detector favors retaining 6L, it can still split if both halves have
+  at least 95% active blocks and less than 1% complex blocks. Each half must be below the high distortion threshold
+  and save at least two SAD units per downsampled pixel relative to the full window. The mean reduction must be
+  at least 30%.
 
-The subdivision of the default 6L into two 5L mini-GoPs will happen if:
-- (((sub_mini_gop_0_dist + sub_mini_gop_1_dist) / 2) < ((bias * top_mini_gop_dist) / 100))), where bias is added to simulate the rate advantage of the top mini-GoP.
-- High top_mini_gop activity, while both sub_mini_gop_0 and sub_mini_gop_1have similar activities. Activity is defined as non-zero motion vector for each block.
-- High top_mini_gop block complexity and low sub_mini_gop_0 and sub_mini_gop_1 complexity. Complexity is defined using the motion estimation distortion of each block.
-- High zoom out activity in both sub_mini_gop_0 and sub_mini_gop_1. Zoom out activity is defined using the motion vector(s) direction.
+The sustained-motion test is limited to 8-bit random access with `--hierarchical-levels 5`, VQ tuning and uncapped
+CRF with AQ mode 2. It excludes startup mini-GoPs, switch-frame configurations, incomplete windows, intra pictures,
+scene changes, end-of-sequence boundaries and changes in aligned picture dimensions.
+
+The first-half search is unnecessary when all three tests are already ruled out. For example, the first half cannot
+contribute negative distortion, so half the second-half distortion, rounded down, is a lower bound on the mean.
+Reaching the biased limit rules out the first test but does not rule out the other two.
 
 ## Notes
 
