@@ -681,74 +681,35 @@ static void early_hme(PictureDecisionContext* ctx, PictureParentControlSet* src_
 #define HIGH_DIST_TH 16 * 16 * 18
 #define LOW_DIST_TH 16 * 16 * 2
 
-static void calc_mini_gop_activity(PictureDecisionContext* ctx, EncodeContext* enc_ctx, uint64_t top_layer_idx,
-                                   uint64_t top_layer_dist, uint8_t top_layer_perc_active, uint8_t top_layer_perc_cplx,
-                                   uint64_t sub_layer_idx0, uint64_t sub_layer_dist0, uint8_t sub_layer0_perc_active,
-                                   uint8_t sub_layer0_perc_cplx, uint64_t sub_layer_idx1, uint64_t sub_layer_dist1,
-                                   uint8_t sub_layer1_perc_active, uint8_t sub_layer1_perc_cplx,
-                                   int16_t top_layer_mv_in_out_count, int16_t sub_layer_mv_in_out_count1,
-                                   int16_t sub_layer_mv_in_out_count2) {
-    (void)top_layer_mv_in_out_count;
-    // The bias is function of the previous mini-gop structure towards less switch(es) within the same gop
-    // 6L will be maintained unless the presence of a significant change compared to the previous mini-gop
-    // To do: make the bias function of the preset; higher is the preset, higher is the bias towards less 6L
-    int bias = (enc_ctx->mini_gop_cnt_per_gop > 1 && enc_ctx->previous_mini_gop_hierarchical_levels == 5) ? 25 : 75;
-    const bool cond1 = top_layer_perc_active >= 95 && !(sub_layer0_perc_active >= 95 && sub_layer1_perc_active < 75) &&
-        !(sub_layer0_perc_active < 75 && sub_layer1_perc_active >= 95);
-    const bool cond2 = top_layer_dist > LOW_DIST_TH && sub_layer_dist0 < HIGH_DIST_TH &&
-        sub_layer_dist1 < HIGH_DIST_TH && top_layer_perc_cplx > 0 && sub_layer0_perc_cplx < 25 &&
-        sub_layer1_perc_cplx < 25 && (((sub_layer_dist0 + sub_layer_dist1) / 2) < ((bias * top_layer_dist) / 100));
-
-    const bool cond3 = MIN(sub_layer_mv_in_out_count1, sub_layer_mv_in_out_count2) > 40 &&
-        MAX(sub_layer_mv_in_out_count1, sub_layer_mv_in_out_count2) > 55;
-
-    if (cond1 && (cond2 || cond3)) {
-        ctx->mini_gop_activity_array[top_layer_idx]  = true;
-        ctx->mini_gop_activity_array[sub_layer_idx0] = false;
-        ctx->mini_gop_activity_array[sub_layer_idx1] = false;
-    }
-}
-
 static void eval_sub_mini_gop(PictureDecisionContext* ctx, EncodeContext* enc_ctx, uint64_t top_layer_idx,
                               uint64_t sub_layer_idx0, uint64_t sub_layer_idx1, PictureParentControlSet* start_pcs,
                               PictureParentControlSet* mid_pcs, PictureParentControlSet* end_pcs) {
     early_hme(ctx, end_pcs, start_pcs);
 
-    uint64_t dist_end_start            = ctx->norm_dist;
-    uint8_t  perc_cplx_end_start       = ctx->perc_cplx;
-    uint8_t  perc_active_end_start     = ctx->perc_active;
-    int16_t  mv_in_out_count_end_start = ctx->mv_in_out_count;
-    early_hme(ctx, end_pcs, mid_pcs);
+    const uint8_t  full_active = ctx->perc_active;
+    const uint64_t full_dist   = ctx->norm_dist;
+    const uint8_t  full_cplx   = ctx->perc_cplx;
 
-    uint64_t dist_end_mid            = ctx->norm_dist;
-    uint8_t  perc_cplx_end_mid       = ctx->perc_cplx;
-    uint8_t  perc_active_end_mid     = ctx->perc_active;
-    int16_t  mv_in_out_count_end_mid = ctx->mv_in_out_count;
+    early_hme(ctx, end_pcs, mid_pcs);
+    const uint64_t last_dist   = ctx->norm_dist;
+    const uint8_t  last_active = ctx->perc_active;
+    const uint8_t  last_cplx   = ctx->perc_cplx;
+    const int16_t  last_mv     = ctx->mv_in_out_count;
 
     early_hme(ctx, mid_pcs, start_pcs);
+    const bool     keep_long = enc_ctx->mini_gop_cnt_per_gop > 1 && enc_ctx->previous_mini_gop_hierarchical_levels == 5;
+    const uint64_t limit     = (keep_long ? 25 : 75) * full_dist / 100;
+    const bool     consistent = !(ctx->perc_active >= 95 && last_active < 75) &&
+        !(ctx->perc_active < 75 && last_active >= 95);
+    const bool by_dist = full_dist > LOW_DIST_TH && full_cplx > 0 && last_cplx < 25 && last_dist < HIGH_DIST_TH &&
+        ctx->perc_cplx < 25 && ctx->norm_dist < HIGH_DIST_TH && (ctx->norm_dist + last_dist) / 2 < limit;
+    const bool by_mv = MIN(ctx->mv_in_out_count, last_mv) > 40 && MAX(ctx->mv_in_out_count, last_mv) > 55;
 
-    uint64_t dist_mid_start            = ctx->norm_dist;
-    uint8_t  perc_cplx_mid_start       = ctx->perc_cplx;
-    uint8_t  perc_active_mid_start     = ctx->perc_active;
-    int16_t  mv_in_out_count_mid_start = ctx->mv_in_out_count;
-
-    calc_mini_gop_activity(ctx,
-                           enc_ctx,
-                           top_layer_idx,
-                           dist_end_start,
-                           perc_active_end_start,
-                           perc_cplx_end_start,
-                           sub_layer_idx0,
-                           dist_mid_start,
-                           perc_active_mid_start,
-                           perc_cplx_mid_start,
-                           sub_layer_idx1,
-                           dist_end_mid,
-                           perc_active_end_mid,
-                           perc_cplx_end_mid,
-                           mv_in_out_count_end_start,
-                           mv_in_out_count_end_mid,
-                           mv_in_out_count_mid_start);
+    if (full_active >= 95 && consistent && (by_dist || by_mv)) {
+        ctx->mini_gop_activity_array[top_layer_idx]  = true;
+        ctx->mini_gop_activity_array[sub_layer_idx0] = false;
+        ctx->mini_gop_activity_array[sub_layer_idx1] = false;
+    }
 }
 
 /***************************************************************************************************
