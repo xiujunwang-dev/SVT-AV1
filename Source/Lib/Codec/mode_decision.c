@@ -27,7 +27,6 @@
 #include "motion_estimation.h"
 
 #include "av1me.h"
-#include "hash.h"
 #include "enc_inter_prediction.h"
 #include "rd_cost.h"
 #include "aom_dsp_rtcd.h"
@@ -3006,6 +3005,18 @@ static void assert_release(int statement) {
     }
 }
 
+static IntraBcHashMatches intrabc_hash_lookup(const HashTable* table, const Buf2D* src, int width) {
+    uint32_t hash_value1, hash_value2;
+    if (!svt_av1_get_block_hash_value(src->buf, src->stride, width, &hash_value1, &hash_value2, 0)) {
+        return (IntraBcHashMatches){0};
+    }
+    const int count = svt_av1_hash_table_count(table, hash_value1);
+    if (count <= 1) {
+        return (IntraBcHashMatches){0};
+    }
+    return (IntraBcHashMatches){svt_av1_hash_get_first(table, hash_value1), count, hash_value2};
+}
+
 static void intra_bc_search(PictureControlSet* pcs, ModeDecisionContext* ctx, const SequenceControlSet* scs,
                             BlkStruct* blk_ptr, Mv* dv_cand, uint8_t* num_dv_cand) {
     IntraBcContext  x_st;
@@ -3045,10 +3056,6 @@ static void intra_bc_search(PictureControlSet* pcs, ModeDecisionContext* ctx, co
     x->sadperbit16 = svt_aom_get_sad_per_bit(frm_hdr->quantization_params.base_q_idx, 0);
     x->errorperbit = full_lambda >> RD_EPB_SHIFT;
     x->errorperbit += (x->errorperbit == 0);
-    //temp buffer for hash me
-    for (int i = 0; i < 2; i++) {
-        EB_MALLOC_ARRAY_NO_CHECK(x->hash_value_buffer[i], AOM_BUFFER_SIZE_FOR_BLOCK_HASH);
-    }
 
     Mv nearestmv, nearmv;
     svt_av1_find_best_ref_mvs_from_stack(ctx->ref_mv_stack /*mbmi_ext*/, xd, ref_frame, &nearestmv, &nearmv);
@@ -3077,6 +3084,9 @@ static void intra_bc_search(PictureControlSet* pcs, ModeDecisionContext* ctx, co
     }
     // setup src for DV search same as ref
     x->plane[0].src = x->xdplane[0].pre[0];
+
+    IntraBcHashMatches matches    = {0};
+    bool               needs_hash = w == h && w <= pcs->ppcs->intrabc_ctrls.max_block_size_hash;
 
     enum IntrabcMotionDirection max_dir = pcs->ppcs->intrabc_ctrls.search_dir ? IBC_MOTION_LEFT : IBC_MOTION_DIRECTIONS;
 
@@ -3144,13 +3154,25 @@ static void intra_bc_search(PictureControlSet* pcs, ModeDecisionContext* ctx, co
         }
 
         // Hash Search
-        const AomVarianceFnPtr* fn_ptr = &svt_aom_mefn_ptr[bsize];
-
         int best_hash_cost = INT_MAX;
         Mv  best_hash_mv   = {{0, 0}};
 
-        svt_av1_intrabc_hash_search(
-            pcs, x, bsize, mi_col * MI_SIZE, mi_row * MI_SIZE, dv_ref, 1, fn_ptr, &best_hash_cost, &best_hash_mv);
+        if (needs_hash) {
+            matches    = intrabc_hash_lookup(&pcs->hash_table, &x->plane[0].src, w);
+            needs_hash = false;
+        }
+        if (matches.count) {
+            svt_av1_intrabc_hash_search(&matches,
+                                        x,
+                                        bsize,
+                                        mi_col * MI_SIZE,
+                                        mi_row * MI_SIZE,
+                                        dv_ref,
+                                        scs->seq_header.sb_size_log2,
+                                        &svt_aom_mefn_ptr[bsize],
+                                        &best_hash_cost,
+                                        &best_hash_mv);
+        }
 
         // Hash produced a candidate
         if (best_hash_cost < INT_MAX) {
@@ -3219,10 +3241,6 @@ static void intra_bc_search(PictureControlSet* pcs, ModeDecisionContext* ctx, co
         }
 
         x->mv_limits = tmp_mv_limits;
-    }
-
-    for (int i = 0; i < 2; i++) {
-        EB_FREE_ARRAY(x->hash_value_buffer[i]);
     }
 }
 
